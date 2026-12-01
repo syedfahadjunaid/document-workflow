@@ -19,7 +19,7 @@
 		<!-- Spring Modulith's release train that matches Spring Boot 4.2 -->
 		<spring-modulith.version>2.2.0</spring-modulith.version>
 		<!-- AWS SDK for Java v2: the S3 client and URL presigner (talks to SeaweedFS, or any S3 store) -->
-		<awssdk.version>2.57.11</awssdk.version>
+		<awssdk.version>2.59.11</awssdk.version>
 		<springdoc.version>3.2.1</springdoc.version>
 		<!-- OpenPDF 3 (package org.openpdf; 2.x was com.lowagie) -->
 		<openpdf.version>3.0.6</openpdf.version>
