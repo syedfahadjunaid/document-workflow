@@ -79,7 +79,7 @@ services:
   # and S3 gateway in one container). Only signed requests are accepted: the API signs short-lived
   # upload and download URLs, and browsers reach the store through nginx on the web app's origin.
   seaweedfs:
-    image: chrislusf/seaweedfs:4.53
+    image: chrislusf/seaweedfs:4.55
     command: ["server", "-s3", "-filer", "-ip=seaweedfs", "-ip.bind=0.0.0.0"]
     environment:
       # With no S3 config file, these are the gateway's only (admin) credentials.
