@@ -1,0 +1,31 @@
+version: 2
+updates:
+  - package-ecosystem: maven
+    directory: /services/docs-api
+    schedule:
+      interval: weekly
+    groups:
+      spring-boot:
+        patterns: ["org.springframework.boot*", "org.springframework.modulith*"]
+      aws-sdk:
+        patterns: ["software.amazon.awssdk*"]
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      react:
+        patterns: ["react", "react-dom", "@types/react*"]
+  - package-ecosystem: docker
+    directories: ["/services/docs-api", "/web"]
+    schedule:
+      interval: weekly
+  # Compose images (postgres, keycloak, seaweedfs) are pinned in docker-compose.yml
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

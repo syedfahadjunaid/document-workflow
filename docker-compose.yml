@@ -1,0 +1,274 @@
+# Document management with an approval workflow, on one machine:
+#
+#   .\scripts\init-env.ps1           (once: writes .env with random local secrets)
+#   docker compose up -d --build     then open http://localhost:5980, or run .\scripts\demo.ps1
+#
+# Web app: http://localhost:5980    API + Swagger UI: http://localhost:8980/swagger-ui.html
+# Keycloak: http://localhost:8981   Object storage (S3 API, signed requests only): 127.0.0.1:59000
+# Mailpit (every email the app sends): http://localhost:58026
+# OpenSearch (the search index; sign-in required): http://localhost:59200   Tika: 127.0.0.1:59998
+# ClamAV (virus scanning of uploads): 127.0.0.1:53310
+#
+# All ports are bound to 127.0.0.1 and deliberately non-standard (other local projects hold the
+# usual ones). Secrets come from .env; nothing has a default password.
+
+name: document-workflow
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: docflow
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      # Used once by infra/postgres/init/01-init.sh to create the logins
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run scripts/init-env.ps1 to create .env}
+    ports:
+      - "127.0.0.1:58432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1 forces TCP, so this only passes once the init script has finished
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d docflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      # Tokens always say iss=http://localhost:8981/realms/docflow, even though the API fetches the
+      # signing keys over the internal Docker network (http://keycloak:8080).
+      KC_HOSTNAME: http://localhost:8981
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+      # Fill the ${...} placeholders of docflow-realm.json, at the first import only.
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?run scripts/init-env.ps1 to create .env}
+      KEYCLOAK_DIRECTORY_SECRET: ${KEYCLOAK_DIRECTORY_SECRET:?run scripts/init-env.ps1 to create .env}
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:?run scripts/init-env.ps1 to create .env}
+    ports:
+      - "127.0.0.1:8981:8080"
+    volumes:
+      - ./infra/keycloak:/opt/keycloak/data/import:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # The Keycloak image has no curl, so talk HTTP to the management port with bash
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      # The first start builds Keycloak's server and imports the realm: minutes on a slow or
+      # busy machine. Failures during start_period don't count, so "up --wait" doesn't give up.
+      start_period: 300s
+    restart: unless-stopped
+
+  # S3-compatible object storage for the document files (SeaweedFS: master, volume server, filer
+  # and S3 gateway in one container). Only signed requests are accepted: the API signs short-lived
+  # upload and download URLs, and browsers reach the store through nginx on the web app's origin.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.53
+    command: ["server", "-s3", "-filer", "-ip=seaweedfs", "-ip.bind=0.0.0.0"]
+    environment:
+      # With no S3 config file, these are the gateway's only (admin) credentials.
+      AWS_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY:?run scripts/init-env.ps1 to create .env}
+      AWS_SECRET_ACCESS_KEY: ${STORAGE_SECRET_KEY:?run scripts/init-env.ps1 to create .env}
+    ports:
+      - "127.0.0.1:59000:8333"
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # Catches every email the API sends (review tasks and outcomes); nothing leaves the machine.
+  mailpit:
+    image: axllent/mailpit:v1.33.1
+    ports:
+      - "127.0.0.1:51026:1025"   # SMTP
+      - "127.0.0.1:58026:8025"   # web UI and API
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # The full-text search index. A trimmed image (infra/opensearch: only the security plugin, and
+  # DocFlow's own users instead of the demo ones): "admin", and "docflow", which the API signs in as
+  # and which may only touch DocFlow's indices. Plain HTTP inside this machine; the security plugin
+  # still demands a password for every request.
+  opensearch:
+    build: ./infra/opensearch
+    image: document-workflow-opensearch:local
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      DOCFLOW_OPENSEARCH_PASSWORD: ${OPENSEARCH_APP_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      # The image's demo setup turns on HTTPS with a self-signed certificate; plain HTTP on the
+      # private network (sign-in still required) keeps the API's client simple.
+      plugins.security.ssl.http.enabled: "false"
+      # Writing to an index that doesn't exist must fail, not silently create one with guessed
+      # field types (e.g. if the index was deleted while the API was running).
+      action.auto_create_index: "false"
+    ports:
+      - "127.0.0.1:59200:9200"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null -u \"admin:$${OPENSEARCH_INITIAL_ADMIN_PASSWORD}\" 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    restart: unless-stopped
+
+  # Apache Tika: reads the text out of PDFs, Word and Excel files and more, for the search index.
+  # Untrusted files are parsed here, in a forked JVM inside this container, never in the API: a
+  # hostile or broken file can crash Tika's parser (which restarts), not the API. No OCR: images and
+  # scans have no searchable text. (The host port is only for running the API from an IDE.)
+  tika:
+    image: apache/tika:4.2.0
+    ports:
+      - "127.0.0.1:59998:9998"
+    healthcheck:
+      # No curl in this image either: plain HTTP over bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9998 && printf 'GET /tika HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q 'Tika Server' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # ClamAV: every upload is scanned before it becomes a version (and files stored before scanning
+  # existed are scanned in the background). Uses about 1-1.5 GB of memory with its virus database
+  # loaded. The image ships a database, so the first start needs no download; freshclam then keeps
+  # it up to date (when the machine is online), on the clamav-data volume. If ClamAV is down,
+  # uploads are refused (503) rather than accepted unscanned. (The host port is only for running the
+  # API from an IDE.)
+  clamav:
+    image: clamav/clamav:1.5.5
+    ports:
+      - "127.0.0.1:53310:3310"
+    volumes:
+      - clamav-data:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 300s   # loading the virus database takes a minute or two
+    restart: unless-stopped
+
+  docs-api:
+    build: ./services/docs-api
+    image: document-workflow-api:local
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/docflow?currentSchema=docflow
+      DB_APP_USERNAME: docflow_app
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      DB_OWNER_USERNAME: docflow_owner
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      # Browsers and scripts reach Keycloak at localhost:8981; this container reaches it as keycloak:8080.
+      KEYCLOAK_ISSUER_URI: http://localhost:8981/realms/docflow
+      KEYCLOAK_BACKCHANNEL_URI: http://keycloak:8080/realms/docflow
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?run scripts/init-env.ps1 to create .env}
+      # The user directory (groups, roles, managers, emails) through Keycloak's admin API.
+      KEYCLOAK_ADMIN_URI: http://keycloak:8080/admin/realms/docflow
+      KEYCLOAK_DIRECTORY_SECRET: ${KEYCLOAK_DIRECTORY_SECRET:?run scripts/init-env.ps1 to create .env}
+      MAIL_HOST: mailpit
+      MAIL_PORT: "1025"
+      # The web app's address: the sign-in redirect URI (and links in emails) are built from it.
+      PUBLIC_URL: http://localhost:5980
+      # The API talks to the store directly; the URLs it signs for browsers point at nginx
+      # (same origin as the web app), which forwards /docflow-blobs/ to the store.
+      STORAGE_ENDPOINT: http://seaweedfs:8333
+      STORAGE_PUBLIC_ENDPOINT: http://localhost:5980
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY:?run scripts/init-env.ps1 to create .env}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY:?run scripts/init-env.ps1 to create .env}
+      # Search: the index (as the least-privileged user "docflow") and the text extractor.
+      OPENSEARCH_URI: http://opensearch:9200
+      OPENSEARCH_APP_PASSWORD: ${OPENSEARCH_APP_PASSWORD:?run scripts/init-env.ps1 to create .env}
+      TIKA_URI: http://tika:9998
+      # Virus scanning (clamd's TCP protocol)
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+      # The keystore whose Ed25519 key signs every review decision: created on first start, on its
+      # own volume (never in the image, never in the database).
+      SIGNING_KEYSTORE_PATH: /var/lib/docflow/signing/signing-keys.p12
+      SIGNING_KEYSTORE_PASSWORD: ${SIGNING_KEYSTORE_PASSWORD:?run scripts/init-env.ps1 to create .env}
+    volumes:
+      - signing-keys:/var/lib/docflow/signing
+    ports:
+      - "127.0.0.1:8980:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      # The API starts without these too (searches answer 503, extraction and indexing retry), but
+      # waiting for them makes the first start and the demo predictable.
+      opensearch:
+        condition: service_healthy
+      tika:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+    healthcheck:
+      # The JRE image has no curl, so talk HTTP to the management port with bash's /dev/tcp
+      # (explicitly bash: the image's /bin/sh is dash, which doesn't have it).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 120s   # Flyway migrations and JVM startup on a first run
+    restart: unless-stopped
+
+  # nginx: serves the React app and forwards /api, sign-in, sign-out and the signed storage URLs,
+  # so the browser only ever talks to this one origin (Keycloak's redirect URI points here too).
+  web:
+    build: ./web
+    image: document-workflow-web:local
+    ports:
+      - "127.0.0.1:5980:8080"
+    depends_on:
+      docs-api:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  seaweedfs-data:
+  opensearch-data:
+  # The signing keys. Losing them doesn't lose any signature, but no new key can verify old ones:
+  # back this volume up together with the database.
+  signing-keys:
+  clamav-data:

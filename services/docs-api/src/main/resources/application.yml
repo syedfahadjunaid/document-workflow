@@ -1,0 +1,192 @@
+spring:
+  application:
+    name: docs-api
+  config:
+    # Lets you run the app from your IDE with the same .env file Docker Compose uses.
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:../../.env[.properties]
+  threads:
+    virtual:
+      enabled: true          # Java 21+ virtual threads: cheap blocking I/O per request (S3 calls, hashing)
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:${POSTGRES_HOST_PORT:58432}/docflow?currentSchema=docflow}
+    # The application's own login: data access only, no DDL, subject to row-level security.
+    username: ${DB_APP_USERNAME:docflow_app}
+    password: ${DB_APP_PASSWORD:}
+    hikari:
+      maximum-pool-size: 20
+  flyway:
+    # Migrations run as the schema owner, a different login from the one the app uses.
+    user: ${DB_OWNER_USERNAME:docflow_owner}
+    password: ${DB_OWNER_PASSWORD:}
+    schemas: docflow
+    default-schema: docflow
+    placeholders:
+      appRole: ${DB_APP_USERNAME:docflow_app}
+  jpa:
+    open-in-view: false      # no lazy loading from controllers; services return DTOs
+    hibernate:
+      ddl-auto: validate     # Flyway owns the schema; Hibernate only checks the entities match it
+    properties:
+      hibernate:
+        default_schema: docflow
+        # Fills in and filters by tenant_id for every @TenantId entity (see TenantIdentifierResolver).
+        tenant_identifier_resolver: com.docflow.shared.TenantIdentifierResolver
+  mvc:
+    problemdetails:
+      enabled: true          # RFC 9457 error bodies
+  mail:
+    # Development: Mailpit catches every email (UI on http://localhost:58026).
+    host: ${MAIL_HOST:localhost}
+    port: ${MAIL_PORT:51026}
+  modulith:
+    events:
+      # Event publications that were stored but never completed (the app stopped mid-way) are
+      # delivered again on startup. Failed ones are retried by EventPublicationMaintenance.
+      republish-outstanding-events-on-restart: true
+      jdbc:
+        schema-initialization:
+          enabled: false     # the event_publication table comes from Flyway (V4)
+  session:
+    timeout: 30m             # browser sessions (like Keycloak's SSO idle timeout)
+    jdbc:
+      initialize-schema: never   # the tables come from Flyway (V2__browser_sessions.sql)
+      table-name: docflow.spring_session
+
+server:
+  port: 8080
+  # Redirects such as "go to / after sign-in" stay relative, so they work behind nginx.
+  tomcat:
+    use-relative-redirects: true
+  servlet:
+    session:
+      cookie:
+        # Not the default "SESSION": cookies on localhost are shared across ports, so other
+        # local apps could collide with a generic name.
+        name: DOCFLOW_SESSION
+        http-only: true      # JavaScript can't read it, so an XSS bug can't steal the session
+        # Lax, not Strict: the cookie must come along when Keycloak redirects the browser back.
+        same-site: lax
+        secure: ${COOKIE_SECURE:false}   # set true wherever the app is served over HTTPS
+  error:
+    include-stacktrace: never
+    include-message: never
+
+management:
+  server:
+    port: 8081               # health and metrics on a separate port that is never published
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+  api-docs:
+    path: /v3/api-docs
+
+docflow:
+  # Where people reach the web app (nginx). The sign-in redirect URI is built from it.
+  public-url: ${PUBLIC_URL:http://localhost:5980}
+  keycloak:
+    # Tokens say iss=http://localhost:8981/realms/docflow (the address scripts and browsers use);
+    # inside Docker this service reaches the same realm as keycloak:8080.
+    issuer-uri: ${KEYCLOAK_ISSUER_URI:http://localhost:8981/realms/docflow}
+    backchannel-uri: ${KEYCLOAK_BACKCHANNEL_URI:http://localhost:8981/realms/docflow}
+    # Bearer tokens (scripts, Swagger UI) must be issued for this audience.
+    audience: docflow-api
+    # Browser sign-in: the confidential client "docflow-web"
+    client-id: docflow-web
+    client-secret: ${KEYCLOAK_CLIENT_SECRET:}
+    # The user directory: who is in group "legal", who has role DIRECTOR, whose manager is whom, and
+    # their email addresses. Read through Keycloak's admin API as the service account of the
+    # confidential client "docflow-directory" (read-only realm-management roles; see KeycloakDirectory).
+    admin-uri: ${KEYCLOAK_ADMIN_URI:http://localhost:8981/admin/realms/docflow}
+    directory-client-id: docflow-directory
+    directory-client-secret: ${KEYCLOAK_DIRECTORY_SECRET:}
+  storage:
+    # Server-side S3 calls go here (inside Docker: the SeaweedFS container).
+    endpoint: ${STORAGE_ENDPOINT:http://localhost:59000}
+    # Presigned URLs for browsers and scripts point here: nginx on the web app's origin, which
+    # forwards /<bucket>/ to the store unchanged (Host header included, so signatures still match).
+    public-endpoint: ${STORAGE_PUBLIC_ENDPOINT:http://localhost:5980}
+    region: us-east-1        # S3 signatures need a region; SeaweedFS accepts any
+    access-key: ${STORAGE_ACCESS_KEY:}
+    secret-key: ${STORAGE_SECRET_KEY:}
+    bucket: docflow-blobs
+  uploads:
+    # How long an upload URL (and the upload it belongs to) stays valid.
+    url-ttl: 15m
+    # Download URLs are handed out per click and used at once, so they can be very short-lived.
+    download-url-ttl: 60s
+    max-bytes: 52428800      # 50 MiB; nginx enforces the same limit on the upload path
+    # Only these declared types are accepted. Never HTML, SVG or scripts: files are served from the
+    # web app's origin (always as attachments, under a sandbox CSP, but defence in depth).
+    allowed-types:
+      - application/pdf
+      - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+      - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+      - application/vnd.openxmlformats-officedocument.presentationml.presentation
+      - application/msword
+      - application/vnd.ms-excel
+      - text/plain
+      - text/markdown
+      - text/csv
+      - image/png
+      - image/jpeg
+    # Expired uploads that never completed: how often to clean up, and how long a "verifying"
+    # upload may run past its expiry before it is considered abandoned (the API died mid-check).
+    cleanup-interval: 60s
+    verifying-grace: 10m
+  reviews:
+    # How often the escalation job looks for overdue review steps.
+    escalation-interval: 30s
+  notifications:
+    from: DocFlow <docflow@docflow.test>
+  events:
+    resubmit-failed-after: 30s
+    keep-completed-for: 7d
+  search:
+    # The full-text index. The API signs in as "docflow", whose role only covers DocFlow's own
+    # indices (infra/opensearch/security/roles.yml).
+    opensearch-uri: ${OPENSEARCH_URI:http://localhost:59200}
+    username: docflow
+    password: ${OPENSEARCH_APP_PASSWORD:}
+    request-timeout: 10s
+    # Apache Tika reads the text out of uploaded files (in its own container).
+    tika-uri: ${TIKA_URI:http://localhost:59998}
+    extraction-timeout: 2m
+    # Text beyond this many characters isn't indexed (the file is marked "truncated"). 1,000,000
+    # characters is several hundred pages, and OpenSearch's highlighter reads at most that much.
+    max-text-chars: 1000000
+    # How often the workers look for work: files to read, and documents to (re)index.
+    extraction-interval: 5s
+    index-interval: 2s
+    # A worker reserves what it claims for this long; if it dies, someone else takes over after it.
+    lease: 5m
+    # A file Tika can't be reached for is tried this often (with growing pauses), then given up on.
+    max-attempts: 5
+  signatures:
+    # Every review decision is signed with the newest key in this PKCS#12 keystore (Ed25519). The
+    # API creates it on first start; it lives on its own Docker volume. Verification trusts only
+    # the keys in here, never anything stored in the database.
+    keystore-path: ${SIGNING_KEYSTORE_PATH:../../.local/signing/signing-keys.p12}
+    keystore-password: ${SIGNING_KEYSTORE_PASSWORD:}
+  retention:
+    # How often replaced versions past their retention period are deleted (admins can also run it now).
+    interval: 1h
+  scanning:
+    # ClamAV scans every upload before it is accepted; if it can't be reached, nothing is accepted.
+    host: ${CLAMAV_HOST:localhost}
+    port: ${CLAMAV_PORT:53310}
+    timeout: 2m
+    # Files stored before scanning existed are scanned in the background.
+    background-interval: 30s
+  scheduling:
+    enabled: true

@@ -1,0 +1,14 @@
+# Settings for the integration tests (activated by @ActiveProfiles("test") on IntegrationTest).
+docflow:
+  scheduling:
+    enabled: false          # tests run background jobs by hand, when they choose
+  keycloak:
+    issuer-uri: http://localhost:8981/realms/docflow
+    backchannel-uri: http://localhost:1/unused   # tests trust a local key instead (TestTokens)
+    client-secret: test-client-secret
+  uploads:
+    max-bytes: 1048576      # 1 MiB keeps the "too large" test cheap
+  signatures:
+    # A keystore of their own for each test run (created on first use, deleted with the build output)
+    keystore-path: target/test-signing/signing-keys-${random.uuid}.p12
+    keystore-password: test-keystore-password

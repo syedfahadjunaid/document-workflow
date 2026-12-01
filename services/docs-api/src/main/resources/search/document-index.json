@@ -1,0 +1,36 @@
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0,
+    "analysis": {
+      "filter": {
+        "english_possessive": { "type": "stemmer", "language": "possessive_english" },
+        "english_stemmer": { "type": "stemmer", "language": "english" }
+      },
+      "analyzer": {
+        "docflow_text": {
+          "type": "custom",
+          "tokenizer": "standard",
+          "filter": ["lowercase", "asciifolding", "english_possessive", "english_stemmer"]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "tenantId": { "type": "keyword" },
+      "documentId": { "type": "long" },
+      "folderId": { "type": "long" },
+      "title": { "type": "text", "analyzer": "docflow_text" },
+      "status": { "type": "keyword" },
+      "owner": { "type": "keyword" },
+      "updatedAt": { "type": "date" },
+      "versionNumber": { "type": "integer" },
+      "fileName": { "type": "text", "analyzer": "docflow_text" },
+      "mimeType": { "type": "keyword" },
+      "textStatus": { "type": "keyword" },
+      "content": { "type": "text", "analyzer": "docflow_text", "index_options": "offsets" }
+    }
+  }
+}

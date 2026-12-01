@@ -1,0 +1,18 @@
+_meta:
+  type: "rolesmapping"
+  config_version: 2
+
+# Who has which role. Only two users exist (see docflow-entrypoint.sh): the demo users of the
+# official image, and their mappings, are gone.
+
+all_access:
+  reserved: true
+  backend_roles:
+    - "admin"
+  description: "The admin user has every permission"
+
+docflow_app:
+  reserved: true
+  users:
+    - "docflow"
+  description: "The DocFlow API"

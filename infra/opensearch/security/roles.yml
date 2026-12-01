@@ -1,0 +1,20 @@
+_meta:
+  type: "roles"
+  config_version: 2
+
+# The DocFlow API. Per tenant it keeps one index, docflow-docs-<tenant>-<timestamp>, behind two
+# aliases: docflow-docs-<tenant> (searches read it) and docflow-docs-<tenant>-write (the indexer
+# writes to it). A rebuild creates a new index, moves the aliases and deletes the old index, so the
+# role may manage indices and aliases, but only those whose names start with "docflow-docs-".
+docflow_app:
+  reserved: true
+  description: "DocFlow's API: its own indices and aliases, nothing else"
+  cluster_permissions:
+    - "cluster_monitor"          # health
+    - "cluster_composite_ops"    # _bulk, _mget, _msearch and alias changes (checked per index too)
+  index_permissions:
+    - index_patterns:
+        - "docflow-docs-*"
+      allowed_actions:
+        - "crud"                 # read, index, update and delete documents
+        - "manage"               # create and delete indices, mappings, settings, aliases
