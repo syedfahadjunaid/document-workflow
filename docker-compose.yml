@@ -99,7 +99,7 @@ services:
 
   # Catches every email the API sends (review tasks and outcomes); nothing leaves the machine.
   mailpit:
-    image: axllent/mailpit:v1.33.1
+    image: axllent/mailpit:v1.34.1
     ports:
       - "127.0.0.1:51026:1025"   # SMTP
       - "127.0.0.1:58026:8025"   # web UI and API
