@@ -22,7 +22,7 @@
 		<awssdk.version>2.57.11</awssdk.version>
 		<springdoc.version>3.2.1</springdoc.version>
 		<!-- OpenPDF 3 (package org.openpdf; 2.x was com.lowagie) -->
-		<openpdf.version>3.0.6</openpdf.version>
+		<openpdf.version>4.0.0</openpdf.version>
 		<checkstyle.version>14.4.0</checkstyle.version>
 		<maven-checkstyle-plugin.version>3.6.0</maven-checkstyle-plugin.version>
 	</properties>
