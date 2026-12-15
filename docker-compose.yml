@@ -145,7 +145,7 @@ services:
   # hostile or broken file can crash Tika's parser (which restarts), not the API. No OCR: images and
   # scans have no searchable text. (The host port is only for running the API from an IDE.)
   tika:
-    image: apache/tika:4.2.0
+    image: apache/tika:4.3.0-1
     ports:
       - "127.0.0.1:59998:9998"
     healthcheck:
